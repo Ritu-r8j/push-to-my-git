@@ -91,11 +91,14 @@ pub fn key_name_to_key(name: &str) -> Result<Key> {
         "f8" => Ok(Key::KEY_F8),
         "control" | "ctrl" => Ok(Key::KEY_LEFTCTRL),
         "alt" => Ok(Key::KEY_LEFTALT),
-        "shift" => Ok(Key::KEY_LEFTSHIFT),
-        _ => Err(anyhow::anyhow!("Unsupported key: {}. Supported: super, f9-f12, ctrl, alt, shift", name)),
+        "shift" => Ok(Key::KEY_RIGHTSHIFT),
+        "leftshift" => Ok(Key::KEY_LEFTSHIFT),
+        "rightshift" => Ok(Key::KEY_RIGHTSHIFT),
+        _ => Err(anyhow::anyhow!("Unsupported key: {}. Supported: super, f9-f12, ctrl, alt, shift, leftshift, rightshift", name)),
     }
 }
 
+#[allow(dead_code)]
 pub fn print_instructions(key_name: &str) {
     println!();
     println!("═══════════════════════════════════════════════════════════════");
@@ -182,6 +185,10 @@ impl VirtualKeyboard {
         let clean_text = text.trim();
 
         for c in clean_text.chars() {
+            if c == '\n' {
+                // Skip newlines to prevent accidental submission
+                continue;
+            }
             if let Some((key, shift)) = char_to_key(c) {
                 self.tap_key(key, shift)?;
             } else {

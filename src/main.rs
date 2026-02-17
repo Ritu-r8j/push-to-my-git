@@ -3,12 +3,13 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tracing::{info, Level};
 use tracing_subscriber::FmtSubscriber;
-use crate::keyboard::VirtualKeyboard;
 
 mod audio;
 mod keyboard;
 mod output;
 mod whisper;
+mod ui;
+mod service;
 
 use whisper::model::WhisperModel;
 use whisper::transcribe::Transcriber;
@@ -51,12 +52,14 @@ enum Commands {
         model: String,
     },
     Hold {
-        #[arg(short, long, default_value = "super")]
+        #[arg(short, long, default_value = "rightshift")]
         key: String,
         #[arg(short, long, default_value = "base")]
         model: String,
         #[arg(short, long)]
         lang: Option<String>,
+        #[arg(short, long, default_value = "2")]
+        threads: usize,
     },
 }
 
@@ -81,8 +84,8 @@ async fn main() -> Result<()> {
         Some(Commands::Download { model }) => {
             handle_download(model).await
         }
-        Some(Commands::Hold { key, model, lang }) => {
-            handle_hold(key, model, lang).await
+        Some(Commands::Hold { key, model, lang, threads }) => {
+            handle_hold(key, model, lang, threads).await
         }
         None => {
             info!("No command specified. Use --help for usage information.");
@@ -111,7 +114,7 @@ async fn handle_record(
     
     info!("Transcribing audio...");
     let transcriber = Transcriber::new(whisper_model);
-    let result = transcriber.transcribe(&audio_data, lang.as_deref())
+    let result = transcriber.transcribe(&audio_data, lang.as_deref(), None)
         .await
         .context("Failed to transcribe audio")?;
     
@@ -142,7 +145,7 @@ async fn handle_file(
     
     info!("Transcribing audio...");
     let transcriber = Transcriber::new(whisper_model);
-    let result = transcriber.transcribe(&audio_data, lang.as_deref())
+    let result = transcriber.transcribe(&audio_data, lang.as_deref(), None)
         .await
         .context("Failed to transcribe audio")?;
     
@@ -220,79 +223,52 @@ async fn handle_hold(
     key_name: String,
     model: String,
     lang: Option<String>,
+    threads: usize,
 ) -> Result<()> {
     keyboard::check_root_permissions()?;
     setup_audio_for_sudo();
     setup_display_for_sudo();
     
-    let model_name = model;
-    
-    info!("Loading Whisper model: {}...", model_name);
-    let whisper_model = WhisperModel::new(&model_name)
-        .await
-        .context("Failed to load Whisper model")?;
-    
-    let key = keyboard::key_name_to_key(&key_name)
-        .context("Failed to parse key name")?;
-    
-    keyboard::print_instructions(&key_name);
-    
-    // Initialize Virtual Keyboard for auto-typing
-    let mut virtual_keyboard = VirtualKeyboard::new()
-        .context("Failed to initialize virtual keyboard")?;
-    info!("Virtual keyboard initialized!");
+    let state = std::sync::Arc::new(std::sync::Mutex::new(service::AppState::default()));
 
-    let transcriber = Transcriber::new(whisper_model);
+    // Spawn background service (transcription loop)
+    let state_bg = state.clone();
+    let key_bg = key_name.clone();
+    let model_bg = model.clone();
+    let lang_bg = lang.clone();
+    let threads_bg = threads;
     
-    loop {
-        match keyboard::capture_key(key) {
-            Ok((was_pressed, _is_pressed)) => {
-                if was_pressed {
-                    println!("\n🎙️  Recording... Release {} to stop", key_name);
-
-                    let audio_data = audio::capture::record_audio_until(async {
-                        let _ = keyboard::wait_for_key_release(key).await;
-                        println!("\n⏹️  Stopping recording...");
-                    })
-                    .await
-                    .context("Failed to capture audio")?;
-                    
-                    println!("\n🔄 Transcribing...");
-                    
-                    match transcriber.transcribe(&audio_data, lang.as_deref()).await {
-                        Ok(result) => {
-                            println!("\n✨ Transcription:");
-                            println!("   {}", result.text);
-                            
-                            // Auto-Type using Virtual Keyboard
-                            if let Err(e) = virtual_keyboard.type_text(&result.text) {
-                                eprintln!("Failed to type text: {:?}", e);
-                            } else {
-                                println!("\n⌨️  Typed into active window!");
-                            }
-                            
-                            // Also copy to clipboard as backup
-                            if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                                if let Err(e) = clipboard.set_text(&result.text) {
-                                    eprintln!("Failed to copy to clipboard: {}", e);
-                                } else {
-                                    println!("📋 Text copied to clipboard (backup)!");
-                                }
-                            }
-                            
-                            println!("\n   Waiting for {} key press...", key_name);
-                        }
-                        Err(e) => {
-                            eprintln!("❌ Transcription failed: {}", e);
-                            println!("   Waiting for {} key press...", key_name);
-                        }
-                    }
-                }
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+            
+        rt.block_on(async {
+            if let Err(e) = service::start_background_service(state_bg, key_bg, model_bg, lang_bg, threads_bg).await {
+                eprintln!("Background service error: {}", e);
             }
-            Err(e) => {
-                eprintln!("Error capturing key: {}", e);
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-        }
-    }
+        });
+    });
+    
+    // Launch GUI Overlay
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_decorations(false) // Borderless
+            .with_transparent(true) // Transparent background
+            .with_always_on_top() // Always on top
+            .with_inner_size([320.0, 100.0])
+            .with_resizable(false)
+            .with_mouse_passthrough(false), // Allow interaction
+        ..Default::default()
+    };
+    
+    eframe::run_native(
+        "LinFlow",
+        options,
+        Box::new(move |cc| Ok(Box::new(ui::app::LinFlowApp::new(cc, state)))),
+    )
+    .map_err(|e| anyhow::anyhow!("GUI Error: {}", e))?;
+    
+    Ok(())
 }

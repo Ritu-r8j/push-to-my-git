@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use crate::whisper::model::WhisperModel;
 use serde::{Deserialize, Serialize};
 
@@ -27,12 +27,13 @@ impl Transcriber {
         Self { model }
     }
 
-    pub async fn transcribe(&self, audio_data: &[u8], language: Option<&str>) -> Result<TranscriptionResult> {
+    pub async fn transcribe(&self, audio_data: &[u8], language: Option<&str>, threads: Option<usize>) -> Result<TranscriptionResult> {
+        let threads_str = threads.map(|t| t.to_string());
         let transcription = self.model.inner().transcribe_audio(
             audio_data.to_vec(),
             false,
             false,
-            None,
+            threads_str.as_deref(),
             language,
             None,
         )
